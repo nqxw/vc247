@@ -1,6 +1,6 @@
 {
   "name": "VC247",
-  "description": "VC247 2.0.0 by sy \u2014 Gateway OP4 only (no local drag). self_mute/deaf/camera/stream. Aggressive background hold.",
+  "description": "VC247 2.1.0 by sy \u2014 Gateway OP4 only (no UI drag). Auto guild resolve. Camera/stream flags.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_voice_24px"
   },
-  "version": "2.0.0",
-  "hash": "f4eefb6c6089e887d33a9000daaac0616d133104f8bbff18fb4dc401e43daed2"
+  "version": "2.1.0",
+  "hash": "e9bb176dc971f0f6393a117f7a339e69daf39764c3c916df0c48eeada3bafc6d"
 }
