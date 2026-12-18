@@ -1,0 +1,16 @@
+{
+  "name": "VC247",
+  "description": "VC247 1.0.0 by sy \u2014 Stay in voice 24/7 (fade voice.py OP 4).",
+  "authors": [
+    {
+      "name": "sy",
+      "id": "0"
+    }
+  ],
+  "main": "index.js",
+  "vendetta": {
+    "icon": "ic_voice_24px"
+  },
+  "version": "1.0.0",
+  "hash": "6092fca1784c55ea440afae14398026fe607113d02e9fd5fdb43824206878292"
+}
