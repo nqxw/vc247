@@ -1,6 +1,6 @@
 {
   "name": "VC247",
-  "description": "VC247 1.0.0 by sy \u2014 Stay in voice 24/7 (fade voice.py OP 4).",
+  "description": "VC247 2.0.0 by sy \u2014 Gateway OP4 only (no local drag). self_mute/deaf/camera/stream. Aggressive background hold.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_voice_24px"
   },
-  "version": "1.0.0",
-  "hash": "6092fca1784c55ea440afae14398026fe607113d02e9fd5fdb43824206878292"
+  "version": "2.0.0",
+  "hash": "f4eefb6c6089e887d33a9000daaac0616d133104f8bbff18fb4dc401e43daed2"
 }
