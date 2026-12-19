@@ -1,6 +1,6 @@
 {
   "name": "VC247",
-  "description": "VC247 2.3.0 by sy \u2014 Object-first OP4 (fixes silent drop). Guild optional. J2C retarget.",
+  "description": "VC247 2.4.0 by sy \u2014 socket.voiceStateUpdate (real client path). Guild optional. J2C.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_voice_24px"
   },
-  "version": "2.3.0",
-  "hash": "ff2a3a7dccdb2d595d4b950fe259aea04f689d4d9412cb1a40bb7e64541ae9d5"
+  "version": "2.4.0",
+  "hash": "e66f7b97fc5ebaf5232462ff9d15293ff46f23eaedf38f34512c0d70136ba689"
 }
