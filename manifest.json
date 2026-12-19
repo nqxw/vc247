@@ -1,6 +1,6 @@
 {
   "name": "VC247",
-  "description": "VC247 2.2.0 by sy \u2014 Multi-path OP4 gateway join. Guild auto-resolve. Camera/stream.",
+  "description": "VC247 2.3.0 by sy \u2014 Object-first OP4 (fixes silent drop). Guild optional. J2C retarget.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_voice_24px"
   },
-  "version": "2.2.0",
-  "hash": "82b03776d69ac53bf505a4b74c54794d68ec39cfc954bc05c634debd49d682ea"
+  "version": "2.3.0",
+  "hash": "ff2a3a7dccdb2d595d4b950fe259aea04f689d4d9412cb1a40bb7e64541ae9d5"
 }

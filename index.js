@@ -1,9 +1,11 @@
 (()=>{
 /**
- * VC247 2.2.0 by sy — Endcord only.
- * Multi-path OP4 send (socket object/string, NativeModules, live WS).
- * Auto guild_id from ChannelStore. self_mute/deaf/video/stream.
- * dragLocal OFF by default. Optional local join toggle separate.
+ * VC247 2.3.0 by sy — Endcord only.
+ * Fix: gateway sock often expects OBJECT not pre-stringified JSON (string was
+ * silently dropped while send() still "succeeded"). Object-first multi-path.
+ * Guild ID optional — auto from ChannelStore; null for DM/group calls.
+ * J2C: retarget when VOICE_STATE moves you to a created room.
+ * Channel type check when ChannelStore has the channel.
  */
 var storage=vendetta.plugin.storage,logger=vendetta.logger,metro=vendetta.metro,ui=vendetta.ui||{};
 function log(){try{var a=["[VC247]"];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);if(logger&&logger.log)logger.log.apply(logger,a);}catch(_e){}}
@@ -11,16 +13,17 @@ function toast(m){try{if(ui.toasts&&ui.toasts.showToast)ui.toasts.showToast(Stri
 function fbp(){try{if(metro.findByProps)return metro.findByProps.apply(metro,arguments);}catch(_e){}return null;}
 function fbs(n){try{if(metro.findByStoreName)return metro.findByStoreName(n);}catch(_e){}return null;}
 
-var M={React:null,RN:null,Forms:null,GatewayStore:null,Dispatcher:null,Voice:null,ChannelStore:null,NativeWS:null};
+var M={React:null,RN:null,Forms:null,GatewayStore:null,Dispatcher:null,Voice:null,ChannelStore:null,Auth:null};
 var running=false,timer=null,watchTimer=null,lastStatus="idle",lastPulse=0,pulseCount=0,unsubs=[],lastSendPath="";
-var KEEP_FG_MS=30000,KEEP_BG_MS=12000,WATCH_MS=15000;
+var KEEP_FG_MS=30000,KEEP_BG_MS=12000,WATCH_MS=12000;
+var myId="";
 
 function ensure(){
   try{
     if(typeof storage.guildId!=="string")storage.guildId="";
     if(typeof storage.channelId!=="string")storage.channelId="";
     if(typeof storage.selfMute!=="boolean")storage.selfMute=true;
-    if(typeof storage.selfDeaf!=="boolean")storage.selfDeaf=true;
+    if(typeof storage.selfDeaf!=="boolean")storage.selfDeaf=false;
     if(typeof storage.selfVideo!=="boolean")storage.selfVideo=false;
     if(typeof storage.selfStream!=="boolean")storage.selfStream=false;
     if(typeof storage.auto!=="boolean")storage.auto=false;
@@ -36,89 +39,126 @@ function resolve(){
   try{M.Dispatcher=(metro.common&&metro.common.FluxDispatcher)||fbp("subscribe","dispatch");}catch(_e5){}
   try{M.Voice=fbp("getVoiceChannelId")||fbp("selectVoiceChannel","getVoiceChannelId");}catch(_e6){}
   try{M.ChannelStore=fbs("ChannelStore")||fbp("getChannel");}catch(_e7){}
+  try{M.Auth=fbp("getToken","getId")||fbp("getCurrentUser")||fbs("UserStore");}catch(_e8){}
   try{
-    var NM=null;
-    if(typeof require==="function"){try{NM=require("react-native").NativeModules;}catch(_e){}}
-    if(!NM&&metro.common&&metro.common.ReactNative)NM=metro.common.ReactNative.NativeModules;
-    if(NM&&NM.WebSocketModule)M.NativeWS=NM.WebSocketModule;
-  }catch(_e8){}
+    if(!myId){
+      if(M.Auth&&typeof M.Auth.getId==="function")myId=String(M.Auth.getId()||"");
+      if(!myId&&M.Auth&&typeof M.Auth.getCurrentUser==="function"){
+        var u=M.Auth.getCurrentUser();if(u&&u.id)myId=String(u.id);
+      }
+      if(!myId){
+        var us=fbs("UserStore");
+        if(us&&us.getCurrentUser){var u2=us.getCurrentUser();if(u2&&u2.id)myId=String(u2.id);}
+      }
+    }
+  }catch(_e9){}
 }
 
+function getChannel(id){
+  try{
+    if(M.ChannelStore&&typeof M.ChannelStore.getChannel==="function")
+      return M.ChannelStore.getChannel(String(id));
+  }catch(_e){}
+  return null;
+}
 function resolveGuildId(channelId){
   var g=String(storage.guildId||"").trim();
   if(g)return g;
   try{
-    if(M.ChannelStore&&typeof M.ChannelStore.getChannel==="function"){
-      var ch=M.ChannelStore.getChannel(String(channelId));
-      if(ch){
-        var gid=ch.guild_id||ch.guildId;
-        if(gid){try{storage.guildId=String(gid);}catch(_e){}return String(gid);}
-      }
+    var ch=getChannel(channelId);
+    if(ch){
+      var gid=ch.guild_id||ch.guildId;
+      if(gid){try{storage.guildId=String(gid);}catch(_e){}return String(gid);}
     }
   }catch(e){log("resolveGuild",String(e));}
   return "";
 }
+function channelHint(channelId){
+  try{
+    var ch=getChannel(channelId);
+    if(!ch)return "not in cache";
+    var t=ch.type;
+    /* 2=voice, 13=stage, guild J2C often type 2 under a category */
+    if(t===2)return "voice";
+    if(t===13)return "stage";
+    if(t===0||t===5)return "text(not voice)";
+    return "type="+t;
+  }catch(_e){return "?";}
+}
 
-function trySendRaw(raw,obj){
-  /* 1) GatewayStore socket */
+/**
+ * Discord gateway sockets on mobile often JSON.stringify internally.
+ * Passing a pre-stringified payload becomes a JSON string literal → ignored.
+ * Try OBJECT first, then string, then opcode-split APIs.
+ */
+function trySendOp4(d){
+  var obj={op:4,d:d};
+  var raw=JSON.stringify(obj);
+  lastSendPath="";
+
+  function attempt(label,fn){
+    try{fn();lastSendPath=label;return true;}catch(e){log("try",label,String(e));return false;}
+  }
+
   try{
     resolve();
     var store=M.GatewayStore;
+    var sock=null;
     if(store){
-      var sock=typeof store.getSocket==="function"?store.getSocket():(store.socket||null);
-      if(sock){
-        if(typeof sock.send==="function"){
-          try{sock.send(raw);lastSendPath="sock.str";return true;}catch(_e){}
-          try{sock.send(obj);lastSendPath="sock.obj";return true;}catch(_e2){}
-        }
-        if(typeof sock.sendGateway==="function"){try{sock.sendGateway(4,obj.d);lastSendPath="sendGateway";return true;}catch(_e3){}}
-        var ws=sock.webSocket||sock._ws||sock.ws||sock._socket;
-        if(ws&&typeof ws.send==="function"){try{ws.send(raw);lastSendPath="sock.ws";return true;}catch(_e4){}}
+      if(typeof store.getSocket==="function")sock=store.getSocket();
+      else sock=store.socket||store._socket||null;
+    }
+
+    if(sock){
+      /* object first */
+      if(typeof sock.send==="function"){
+        if(attempt("sock.obj",function(){sock.send(obj);}))return true;
+        if(attempt("sock.str",function(){sock.send(raw);}))return true;
+      }
+      /* some builds: send(op, data) */
+      if(typeof sock.send==="function"){
+        if(attempt("sock.op4",function(){sock.send(4,d);}))return true;
+      }
+      if(typeof sock.sendGateway==="function"){
+        if(attempt("sendGateway",function(){sock.sendGateway(4,d);}))return true;
+      }
+      if(typeof sock.manageState==="function"){
+        if(attempt("manageState",function(){sock.manageState(d);}))return true;
+      }
+      var ws=sock.webSocket||sock._ws||sock.ws||sock._socket;
+      if(ws&&typeof ws.send==="function"){
+        if(attempt("ws.str",function(){ws.send(raw);}))return true;
       }
     }
-  }catch(e){log("send1",String(e));}
+  }catch(e){log("send gate",String(e));}
 
-  /* 2) findByProps gateway helpers */
   try{
-    var g=fbp("getSocket","socket");
+    var g=fbp("getSocket");
     if(g&&typeof g.getSocket==="function"){
       var s=g.getSocket();
       if(s&&typeof s.send==="function"){
-        try{s.send(raw);lastSendPath="fbp.str";return true;}catch(_e){}
-        try{s.send(obj);lastSendPath="fbp.obj";return true;}catch(_e2){}
+        if(attempt("fbp.obj",function(){s.send(obj);}))return true;
+        if(attempt("fbp.str",function(){s.send(raw);}))return true;
       }
     }
-  }catch(_e5){}
+  }catch(_e2){}
 
-  /* 3) NativeModules WebSocketModule — last open discord gateway */
+  /* Voice state action modules */
   try{
-    if(M.NativeWS&&typeof M.NativeWS.send==="function"){
-      /* can't know socketId easily — skip unless we tracked it */
-    }
-  }catch(_e6){}
-
-  /* 4) VoiceStateUpdate action modules */
-  try{
-    var vs=fbp("setSelfMute","setSelfDeaf")||fbp("toggleSelfMute")||fbp("updateVoiceState");
+    var vs=fbp("selectVoiceChannel","getVoiceChannelId")||fbp("updateVoiceState");
     if(vs&&typeof vs.updateVoiceState==="function"){
-      vs.updateVoiceState(obj.d);lastSendPath="updateVoiceState";return true;
+      if(attempt("updateVoiceState",function(){vs.updateVoiceState(d);}))return true;
     }
-  }catch(_e7){}
+  }catch(_e3){}
 
   return false;
-}
-
-function sendOp4(d){
-  var obj={op:4,d:d};
-  var raw=JSON.stringify(obj);
-  var ok=trySendRaw(raw,obj);
-  if(!ok)log("sendOp4 failed all paths");
-  return ok;
 }
 
 function presenceJoin(channelId,guildId){
   var cid=channelId?String(channelId):null;
   var gid=guildId?String(guildId):null;
+  if(gid==="")gid=null;
+
   var d={
     guild_id:gid,
     channel_id:cid,
@@ -127,15 +167,16 @@ function presenceJoin(channelId,guildId){
     self_video:!!storage.selfVideo
   };
   if(storage.selfStream)d.self_stream=true;
-  var ok=sendOp4(d);
-  if(ok)log("op4",cid||"leave","g="+gid,"path="+lastSendPath);
+
+  var ok=trySendOp4(d);
+  if(ok)log("op4",cid||"leave","g="+gid,"path="+lastSendPath,"hint="+channelHint(cid||""));
 
   if(cid&&storage.dragLocal===true){
     try{
       var sel=fbp("selectVoiceChannel")||M.Voice;
       if(sel&&typeof sel.selectVoiceChannel==="function"){
         sel.selectVoiceChannel(cid);
-        log("dragLocal select",cid);
+        lastSendPath=(lastSendPath||"")+"+drag";
         ok=true;
       }
     }catch(e){log("dragLocal",String(e));}
@@ -153,11 +194,11 @@ function pulse(reason){
   if(!running)return false;
   var c=String(storage.channelId||"").trim();
   if(!c){lastStatus="need channel id";return false;}
-  var g=resolveGuildId(c);
-  if(!g){lastStatus="need guild id";toast("set Guild ID");return false;}
-  var ok=presenceJoin(c,g);
+  var g=resolveGuildId(c); /* may be "" → null in presenceJoin */
+  var hint=channelHint(c);
+  var ok=presenceJoin(c,g||null);
   lastPulse=Date.now();pulseCount++;
-  lastStatus=(ok?"OK "+c:"FAIL")+" · g="+g+" · #"+pulseCount+" · "+(lastSendPath||"?")+(reason?" · "+reason:"");
+  lastStatus=(ok?"OK":"FAIL")+" "+c+" · g="+(g||"null")+" · "+hint+" · #"+pulseCount+" · "+(lastSendPath||"?")+(reason?" · "+reason:"");
   return ok;
 }
 
@@ -175,28 +216,29 @@ function start(){
   ensure();resolve();
   var c=String(storage.channelId||"").trim();
   if(!c){toast("set channel id");return;}
-  var g=resolveGuildId(c);
-  if(!g){toast("set Guild ID (required)");return;}
+  /* guild optional — auto or null */
+  resolveGuildId(c);
+  var hint=channelHint(c);
+  if(hint==="text(not voice)"){toast("that id is a text channel");}
   running=true;
   try{storage.auto=true;}catch(_e){}
   pulseCount=0;
   if(!pulse("start")){
-    /* one more path: local select as last resort without marking dragLocal permanent */
     try{
       var sel=fbp("selectVoiceChannel");
       if(sel&&typeof sel.selectVoiceChannel==="function"){
         sel.selectVoiceChannel(c);
         lastSendPath="fallback.select";
-        lastStatus="fallback selectVoiceChannel · "+c;
-        toast("gateway fail → local select fallback");
+        lastStatus="fallback select · "+c;
+        toast("gateway miss → local select");
         scheduleKeep();startWatch();
         return;
       }
     }catch(_e2){}
-    running=false;toast("op4 failed — no gateway path");return;
+    running=false;toast("op4 failed — no gateway");return;
   }
   scheduleKeep();startWatch();
-  toast("VC247 · "+lastSendPath+" · "+c);
+  toast("VC247 · "+lastSendPath+" · "+hint);
 }
 function stop(){
   running=false;
@@ -212,12 +254,37 @@ function toggle(key,label){
   if(running)pulse(label);
 }
 
+function onVoiceState(payload){
+  if(!running)return;
+  try{
+    var st=payload;
+    if(st&&st.voiceState)st=st.voiceState;
+    if(st&&st.state)st=st.state;
+    if(!st)return;
+    var uid=String(st.userId||st.user_id||"");
+    if(myId&&uid&&uid!==myId)return;
+    var ch=st.channelId||st.channel_id;
+    if(!ch)return;
+    var want=String(storage.channelId||"").trim();
+    if(String(ch)!==want){
+      /* J2C move into created room — lock onto it */
+      log("retarget",want,"→",ch);
+      try{storage.channelId=String(ch);}catch(_e){}
+      var g=st.guildId||st.guild_id;
+      if(g){try{storage.guildId=String(g);}catch(_e2){}}
+      toast("J2C → "+ch);
+      setTimeout(function(){pulse("j2c");},400);
+    }
+  }catch(e){log("vs",String(e));}
+}
+
 function onLoad(){
   try{
     ensure();resolve();
     if(M.Dispatcher&&typeof M.Dispatcher.subscribe==="function"){
       try{var u=M.Dispatcher.subscribe("CONNECTION_OPEN",function(){if(running)setTimeout(function(){pulse("reconnect");scheduleKeep();},1000);});if(typeof u==="function")unsubs.push(u);}catch(_e){}
-      try{var u2=M.Dispatcher.subscribe("VOICE_STATE_UPDATE",function(){if(running)setTimeout(function(){pulse("vs");},1500);});if(typeof u2==="function")unsubs.push(u2);}catch(_e2){}
+      try{var u2=M.Dispatcher.subscribe("VOICE_STATE_UPDATE",function(p){onVoiceState(p);if(running)setTimeout(function(){pulse("vs");},1800);});if(typeof u2==="function")unsubs.push(u2);}catch(_e2){}
+      try{var u3=M.Dispatcher.subscribe("VOICE_STATE_UPDATES",function(p){onVoiceState(p);});if(typeof u3==="function")unsubs.push(u3);}catch(_e3){}
     }
     try{
       var AppState=(M.RN&&M.RN.AppState)||null;
@@ -229,9 +296,9 @@ function onLoad(){
         });
         if(sub&&sub.remove)unsubs.push(function(){try{sub.remove();}catch(_e){}});
       }
-    }catch(_e3){}
+    }catch(_e4){}
     if(storage.auto&&storage.channelId)setTimeout(function(){try{start();}catch(_e){}},2500);
-    toast("VC247 2.2");
+    toast("VC247 2.3");
   }catch(e){log("onLoad",String(e));}
 }
 function onUnload(){stop();for(var i=0;i<unsubs.length;i++){try{unsubs[i]();}catch(_e){}}unsubs.length=0;}
@@ -244,30 +311,23 @@ function Settings(){
     if(!React||!React.createElement)return null;
     var status=(running?"ON":"OFF")+" · "+lastStatus;
     var kids=[];
-    function pushRow(lab,sub,fn){
-      if(Forms&&Forms.FormRow)kids.push(React.createElement(Forms.FormRow,{label:lab,subLabel:sub,onPress:fn}));
-    }
     if(Forms&&Forms.FormRow){
-      pushRow("VC247 2.2",status,null);
+      kids.push(React.createElement(Forms.FormRow,{label:"VC247 2.3",subLabel:status}));
       if(Forms.FormInput){
-        kids.push(React.createElement(Forms.FormInput,{title:"Guild ID",value:String(storage.guildId||""),placeholder:"required",onChange:function(v){try{storage.guildId=String(v||"");}catch(_e){}}}));
-        kids.push(React.createElement(Forms.FormInput,{title:"Channel ID",value:String(storage.channelId||""),placeholder:"voice channel id",onChange:function(v){try{storage.channelId=String(v||"");}catch(_e){}}}));
+        kids.push(React.createElement(Forms.FormInput,{title:"Channel ID (required)",value:String(storage.channelId||""),placeholder:"voice channel snowflake",onChange:function(v){try{storage.channelId=String(v||"");}catch(_e){}}}));
+        kids.push(React.createElement(Forms.FormInput,{title:"Guild ID (optional)",value:String(storage.guildId||""),placeholder:"auto from channel cache",onChange:function(v){try{storage.guildId=String(v||"");}catch(_e){}}}));
       }
-      pushRow(storage.selfMute?"mute ON":"mute OFF",null,function(){toggle("selfMute","mute");});
-      pushRow(storage.selfDeaf?"deaf ON":"deaf OFF",null,function(){toggle("selfDeaf","deaf");});
-      pushRow(storage.selfVideo?"camera ON":"camera OFF",null,function(){toggle("selfVideo","camera");});
-      pushRow(storage.selfStream?"stream ON":"stream OFF",null,function(){toggle("selfStream","stream");});
-      pushRow(storage.aggressive?"aggressive ON":"aggressive OFF","faster keepalive",function(){storage.aggressive=!storage.aggressive;if(running)scheduleKeep();});
-      pushRow(storage.dragLocal?"drag local ON":"drag local OFF","ON = also open phone VC UI",function(){storage.dragLocal=!storage.dragLocal;toast("drag="+!!storage.dragLocal);});
-      pushRow(running?"STOP":"START",lastSendPath||"multi-path OP4",function(){if(running)stop();else start();});
-      pushRow("Pulse now",null,function(){resolve();pulse("manual");toast(lastStatus);});
+      kids.push(React.createElement(Forms.FormRow,{label:storage.selfMute?"mute ON":"mute OFF",onPress:function(){toggle("selfMute","mute");}}));
+      kids.push(React.createElement(Forms.FormRow,{label:storage.selfDeaf?"deaf ON":"deaf OFF",onPress:function(){toggle("selfDeaf","deaf");}}));
+      kids.push(React.createElement(Forms.FormRow,{label:storage.selfVideo?"camera ON":"camera OFF",onPress:function(){toggle("selfVideo","camera");}}));
+      kids.push(React.createElement(Forms.FormRow,{label:storage.selfStream?"stream ON":"stream OFF",onPress:function(){toggle("selfStream","stream");}}));
+      kids.push(React.createElement(Forms.FormRow,{label:storage.aggressive?"aggressive ON":"aggressive OFF",subLabel:"faster keepalive",onPress:function(){storage.aggressive=!storage.aggressive;if(running)scheduleKeep();}}));
+      kids.push(React.createElement(Forms.FormRow,{label:storage.dragLocal?"drag local ON":"drag local OFF",subLabel:"ON opens phone VC UI too",onPress:function(){storage.dragLocal=!storage.dragLocal;toast("drag="+!!storage.dragLocal);}}));
+      kids.push(React.createElement(Forms.FormRow,{label:running?"STOP":"START",subLabel:lastSendPath||"object-first OP4",onPress:function(){if(running)stop();else start();}}));
+      kids.push(React.createElement(Forms.FormRow,{label:"Pulse now",onPress:function(){resolve();pulse("manual");toast(lastStatus);}}));
     }
-    var body;
-    if(Forms&&Forms.FormSection)body=React.createElement(Forms.FormSection,{title:"VC247"},kids);
-    else body=React.createElement(React.Fragment,null,kids);
-    if(RN&&RN.ScrollView){
-      return React.createElement(RN.ScrollView,{style:{flex:1},contentContainerStyle:{paddingBottom:64,flexGrow:1},keyboardShouldPersistTaps:"handled",nestedScrollEnabled:true},body);
-    }
+    var body=Forms&&Forms.FormSection?React.createElement(Forms.FormSection,{title:"VC247"},kids):React.createElement(React.Fragment,null,kids);
+    if(RN&&RN.ScrollView)return React.createElement(RN.ScrollView,{style:{flex:1},contentContainerStyle:{paddingBottom:64,flexGrow:1},keyboardShouldPersistTaps:"handled",nestedScrollEnabled:true},body);
     return body;
   }catch(e){log("Settings",String(e));}
   return null;
