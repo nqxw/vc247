@@ -1,6 +1,6 @@
 {
   "name": "VC247",
-  "description": "VC247 2.1.0 by sy \u2014 Gateway OP4 only (no UI drag). Auto guild resolve. Camera/stream flags.",
+  "description": "VC247 2.2.0 by sy \u2014 Multi-path OP4 gateway join. Guild auto-resolve. Camera/stream.",
   "authors": [
     {
       "name": "sy",
@@ -11,6 +11,6 @@
   "vendetta": {
     "icon": "ic_voice_24px"
   },
-  "version": "2.1.0",
-  "hash": "e9bb176dc971f0f6393a117f7a339e69daf39764c3c916df0c48eeada3bafc6d"
+  "version": "2.2.0",
+  "hash": "82b03776d69ac53bf505a4b74c54794d68ec39cfc954bc05c634debd49d682ea"
 }

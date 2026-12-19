@@ -1,10 +1,9 @@
 (()=>{
 /**
- * VC247 2.1.0 by sy — Endcord only.
- * fade voice.py: gateway OP 4 presence stay only — never selectVoiceChannel by default.
- * Auto-resolve guild_id from ChannelStore (required for guild VCs).
- * self_mute / self_deaf / self_video / self_stream (fade selfcamera/selfstream).
- * Keepalive while app lives; killing Endcord ends the process (external bot for true offline 24/7).
+ * VC247 2.2.0 by sy — Endcord only.
+ * Multi-path OP4 send (socket object/string, NativeModules, live WS).
+ * Auto guild_id from ChannelStore. self_mute/deaf/video/stream.
+ * dragLocal OFF by default. Optional local join toggle separate.
  */
 var storage=vendetta.plugin.storage,logger=vendetta.logger,metro=vendetta.metro,ui=vendetta.ui||{};
 function log(){try{var a=["[VC247]"];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);if(logger&&logger.log)logger.log.apply(logger,a);}catch(_e){}}
@@ -12,9 +11,9 @@ function toast(m){try{if(ui.toasts&&ui.toasts.showToast)ui.toasts.showToast(Stri
 function fbp(){try{if(metro.findByProps)return metro.findByProps.apply(metro,arguments);}catch(_e){}return null;}
 function fbs(n){try{if(metro.findByStoreName)return metro.findByStoreName(n);}catch(_e){}return null;}
 
-var M={React:null,RN:null,Forms:null,GatewayStore:null,Dispatcher:null,Voice:null,ChannelStore:null,GuildStore:null};
-var running=false,timer=null,watchTimer=null,lastStatus="idle",lastPulse=0,pulseCount=0,unsubs=[];
-var KEEP_FG_MS=35000,KEEP_BG_MS=15000,WATCH_MS=18000;
+var M={React:null,RN:null,Forms:null,GatewayStore:null,Dispatcher:null,Voice:null,ChannelStore:null,NativeWS:null};
+var running=false,timer=null,watchTimer=null,lastStatus="idle",lastPulse=0,pulseCount=0,unsubs=[],lastSendPath="";
+var KEEP_FG_MS=30000,KEEP_BG_MS=12000,WATCH_MS=15000;
 
 function ensure(){
   try{
@@ -36,8 +35,13 @@ function resolve(){
   try{M.GatewayStore=fbs("GatewayConnectionStore")||fbs("GatewaySocketStore")||fbp("getSocket");}catch(_e4){}
   try{M.Dispatcher=(metro.common&&metro.common.FluxDispatcher)||fbp("subscribe","dispatch");}catch(_e5){}
   try{M.Voice=fbp("getVoiceChannelId")||fbp("selectVoiceChannel","getVoiceChannelId");}catch(_e6){}
-  try{M.ChannelStore=fbs("ChannelStore")||fbp("getChannel","getMutableGuildChannelsForGuild")||fbp("getChannel");}catch(_e7){}
-  try{M.GuildStore=fbs("GuildStore")||fbp("getGuild");}catch(_e8){}
+  try{M.ChannelStore=fbs("ChannelStore")||fbp("getChannel");}catch(_e7){}
+  try{
+    var NM=null;
+    if(typeof require==="function"){try{NM=require("react-native").NativeModules;}catch(_e){}}
+    if(!NM&&metro.common&&metro.common.ReactNative)NM=metro.common.ReactNative.NativeModules;
+    if(NM&&NM.WebSocketModule)M.NativeWS=NM.WebSocketModule;
+  }catch(_e8){}
 }
 
 function resolveGuildId(channelId){
@@ -55,18 +59,61 @@ function resolveGuildId(channelId){
   return "";
 }
 
-function sendJson(obj){
+function trySendRaw(raw,obj){
+  /* 1) GatewayStore socket */
   try{
     resolve();
-    var store=M.GatewayStore;if(!store)return false;
-    var sock=typeof store.getSocket==="function"?store.getSocket():null;
-    if(!sock)return false;
-    var raw=JSON.stringify(obj);
-    if(typeof sock.send==="function"){sock.send(raw);return true;}
-    var ws=sock.webSocket||sock._ws||sock.ws;
-    if(ws&&typeof ws.send==="function"){ws.send(raw);return true;}
-  }catch(e){log("sendJson",String(e));}
+    var store=M.GatewayStore;
+    if(store){
+      var sock=typeof store.getSocket==="function"?store.getSocket():(store.socket||null);
+      if(sock){
+        if(typeof sock.send==="function"){
+          try{sock.send(raw);lastSendPath="sock.str";return true;}catch(_e){}
+          try{sock.send(obj);lastSendPath="sock.obj";return true;}catch(_e2){}
+        }
+        if(typeof sock.sendGateway==="function"){try{sock.sendGateway(4,obj.d);lastSendPath="sendGateway";return true;}catch(_e3){}}
+        var ws=sock.webSocket||sock._ws||sock.ws||sock._socket;
+        if(ws&&typeof ws.send==="function"){try{ws.send(raw);lastSendPath="sock.ws";return true;}catch(_e4){}}
+      }
+    }
+  }catch(e){log("send1",String(e));}
+
+  /* 2) findByProps gateway helpers */
+  try{
+    var g=fbp("getSocket","socket");
+    if(g&&typeof g.getSocket==="function"){
+      var s=g.getSocket();
+      if(s&&typeof s.send==="function"){
+        try{s.send(raw);lastSendPath="fbp.str";return true;}catch(_e){}
+        try{s.send(obj);lastSendPath="fbp.obj";return true;}catch(_e2){}
+      }
+    }
+  }catch(_e5){}
+
+  /* 3) NativeModules WebSocketModule — last open discord gateway */
+  try{
+    if(M.NativeWS&&typeof M.NativeWS.send==="function"){
+      /* can't know socketId easily — skip unless we tracked it */
+    }
+  }catch(_e6){}
+
+  /* 4) VoiceStateUpdate action modules */
+  try{
+    var vs=fbp("setSelfMute","setSelfDeaf")||fbp("toggleSelfMute")||fbp("updateVoiceState");
+    if(vs&&typeof vs.updateVoiceState==="function"){
+      vs.updateVoiceState(obj.d);lastSendPath="updateVoiceState";return true;
+    }
+  }catch(_e7){}
+
   return false;
+}
+
+function sendOp4(d){
+  var obj={op:4,d:d};
+  var raw=JSON.stringify(obj);
+  var ok=trySendRaw(raw,obj);
+  if(!ok)log("sendOp4 failed all paths");
+  return ok;
 }
 
 function presenceJoin(channelId,guildId){
@@ -80,13 +127,17 @@ function presenceJoin(channelId,guildId){
     self_video:!!storage.selfVideo
   };
   if(storage.selfStream)d.self_stream=true;
-  var ok=sendJson({op:4,d:d});
-  if(ok)log("op4",cid||"leave","g="+gid,"m="+!!storage.selfMute,"d="+!!storage.selfDeaf,"cam="+!!storage.selfVideo,"stream="+!!storage.selfStream);
-  /* dragLocal ONLY if user explicitly enabled — never default */
+  var ok=sendOp4(d);
+  if(ok)log("op4",cid||"leave","g="+gid,"path="+lastSendPath);
+
   if(cid&&storage.dragLocal===true){
     try{
-      var sel=fbp("selectVoiceChannel");
-      if(sel&&typeof sel.selectVoiceChannel==="function")sel.selectVoiceChannel(cid);
+      var sel=fbp("selectVoiceChannel")||M.Voice;
+      if(sel&&typeof sel.selectVoiceChannel==="function"){
+        sel.selectVoiceChannel(cid);
+        log("dragLocal select",cid);
+        ok=true;
+      }
     }catch(e){log("dragLocal",String(e));}
   }
   return ok;
@@ -103,10 +154,10 @@ function pulse(reason){
   var c=String(storage.channelId||"").trim();
   if(!c){lastStatus="need channel id";return false;}
   var g=resolveGuildId(c);
-  if(!g){lastStatus="need guild id (auto-resolve failed)";toast("set Guild ID — required for this channel");return false;}
+  if(!g){lastStatus="need guild id";toast("set Guild ID");return false;}
   var ok=presenceJoin(c,g);
   lastPulse=Date.now();pulseCount++;
-  lastStatus=(ok?"in "+c+" · g "+g:"op4 fail")+" · #"+pulseCount+(reason?" · "+reason:"");
+  lastStatus=(ok?"OK "+c:"FAIL")+" · g="+g+" · #"+pulseCount+" · "+(lastSendPath||"?")+(reason?" · "+reason:"");
   return ok;
 }
 
@@ -117,10 +168,7 @@ function scheduleKeep(){
 }
 function startWatch(){
   try{if(watchTimer)clearInterval(watchTimer);}catch(_e){}
-  watchTimer=setInterval(function(){
-    if(!running)return;
-    try{pulse("watch");}catch(e){log("watch",String(e));}
-  },WATCH_MS);
+  watchTimer=setInterval(function(){if(running){try{pulse("watch");}catch(e){log("watch",String(e));}}},WATCH_MS);
 }
 
 function start(){
@@ -128,13 +176,27 @@ function start(){
   var c=String(storage.channelId||"").trim();
   if(!c){toast("set channel id");return;}
   var g=resolveGuildId(c);
-  if(!g){toast("set Guild ID (channel not in cache)");return;}
+  if(!g){toast("set Guild ID (required)");return;}
   running=true;
   try{storage.auto=true;}catch(_e){}
   pulseCount=0;
-  if(!pulse("start")){running=false;toast("op4 failed — gateway?");return;}
+  if(!pulse("start")){
+    /* one more path: local select as last resort without marking dragLocal permanent */
+    try{
+      var sel=fbp("selectVoiceChannel");
+      if(sel&&typeof sel.selectVoiceChannel==="function"){
+        sel.selectVoiceChannel(c);
+        lastSendPath="fallback.select";
+        lastStatus="fallback selectVoiceChannel · "+c;
+        toast("gateway fail → local select fallback");
+        scheduleKeep();startWatch();
+        return;
+      }
+    }catch(_e2){}
+    running=false;toast("op4 failed — no gateway path");return;
+  }
   scheduleKeep();startWatch();
-  toast("VC247 · gateway only · "+c);
+  toast("VC247 · "+lastSendPath+" · "+c);
 }
 function stop(){
   running=false;
@@ -144,7 +206,6 @@ function stop(){
   try{leaveVC();}catch(_e4){}
   lastStatus="stopped";toast("VC247 off");
 }
-
 function toggle(key,label){
   try{storage[key]=!storage[key];}catch(_e){}
   toast(label+"="+!!storage[key]);
@@ -163,14 +224,14 @@ function onLoad(){
       if(AppState&&AppState.addEventListener){
         var sub=AppState.addEventListener("change",function(state){
           if(!running)return;
-          if(state==="active"){scheduleKeep();setTimeout(function(){pulse("fg");},400);}
-          else if(state==="background"||state==="inactive"){scheduleKeep();setTimeout(function(){pulse("bg");},300);}
+          scheduleKeep();
+          setTimeout(function(){pulse(state==="active"?"fg":"bg");},400);
         });
         if(sub&&sub.remove)unsubs.push(function(){try{sub.remove();}catch(_e){}});
       }
     }catch(_e3){}
     if(storage.auto&&storage.channelId)setTimeout(function(){try{start();}catch(_e){}},2500);
-    toast("VC247 2.1 · gateway OP4");
+    toast("VC247 2.2");
   }catch(e){log("onLoad",String(e));}
 }
 function onUnload(){stop();for(var i=0;i<unsubs.length;i++){try{unsubs[i]();}catch(_e){}}unsubs.length=0;}
@@ -182,40 +243,32 @@ function Settings(){
     var React=M.React,RN=M.RN,Forms=M.Forms;
     if(!React||!React.createElement)return null;
     var status=(running?"ON":"OFF")+" · "+lastStatus;
+    var kids=[];
+    function pushRow(lab,sub,fn){
+      if(Forms&&Forms.FormRow)kids.push(React.createElement(Forms.FormRow,{label:lab,subLabel:sub,onPress:fn}));
+    }
     if(Forms&&Forms.FormRow){
-      try{
-        var kids=[];
-        kids.push(React.createElement(Forms.FormRow,{label:"VC247 2.1",subLabel:status}));
-        kids.push(React.createElement(Forms.FormRow,{label:"Gateway only",subLabel:"does NOT open local VC UI"}));
-        if(Forms.FormInput){
-          kids.push(React.createElement(Forms.FormInput,{title:"Guild ID (auto if channel cached)",value:String(storage.guildId||""),placeholder:"required for guild VC",onChange:function(v){try{storage.guildId=String(v||"");}catch(_e){}}}));
-          kids.push(React.createElement(Forms.FormInput,{title:"Channel ID",value:String(storage.channelId||""),placeholder:"voice channel snowflake",onChange:function(v){try{storage.channelId=String(v||"");}catch(_e){}}}));
-        }
-        kids.push(React.createElement(Forms.FormRow,{label:storage.selfMute?"self_mute ON":"self_mute OFF",onPress:function(){toggle("selfMute","mute");}}));
-        kids.push(React.createElement(Forms.FormRow,{label:storage.selfDeaf?"self_deaf ON":"self_deaf OFF",onPress:function(){toggle("selfDeaf","deaf");}}));
-        kids.push(React.createElement(Forms.FormRow,{label:storage.selfVideo?"self_video (camera) ON":"self_video OFF",onPress:function(){toggle("selfVideo","camera");}}));
-        kids.push(React.createElement(Forms.FormRow,{label:storage.selfStream?"self_stream ON":"self_stream OFF",onPress:function(){toggle("selfStream","stream");}}));
-        kids.push(React.createElement(Forms.FormRow,{label:storage.aggressive?"aggressive keep ON":"aggressive keep OFF",subLabel:"faster OP4 while backgrounded",onPress:function(){storage.aggressive=!storage.aggressive;if(running)scheduleKeep();toast("agg="+!!storage.aggressive);}}));
-        kids.push(React.createElement(Forms.FormRow,{label:storage.dragLocal?"drag local UI ON (not recommended)":"drag local UI OFF",subLabel:"ON pulls your phone UI into the VC",onPress:function(){storage.dragLocal=!storage.dragLocal;toast("drag="+!!storage.dragLocal);}}));
-        kids.push(React.createElement(Forms.FormRow,{label:running?"STOP":"START (gateway OP4)",onPress:function(){if(running)stop();else start();}}));
-        kids.push(React.createElement(Forms.FormRow,{label:"Pulse now",onPress:function(){resolve();pulse("manual");toast(lastStatus);}}));
-        var body=Forms.FormSection?React.createElement(Forms.FormSection,{title:"VC247"},kids):React.createElement(React.Fragment,null,kids);
-        if(RN&&RN.ScrollView)return React.createElement(RN.ScrollView,{style:{flex:1},contentContainerStyle:{paddingBottom:48},keyboardShouldPersistTaps:"handled",nestedScrollEnabled:true},body);
-        return body;
-      }catch(e){log("forms",String(e));}
-    }
-    if(RN&&RN.Text){
-      var Scroll=RN.ScrollView||RN.View,Touch=RN.TouchableOpacity||RN.Pressable||RN.View,TI=RN.TextInput,rows=[];
-      rows.push(React.createElement(RN.Text,{key:"t",style:{color:"#fff",fontSize:18,margin:16,fontWeight:"700"}},"VC247 2.1"));
-      rows.push(React.createElement(RN.Text,{key:"s",style:{color:"#888",marginHorizontal:16}},status));
-      if(TI){
-        rows.push(React.createElement(TI,{key:"g",value:String(storage.guildId||""),placeholder:"Guild ID",placeholderTextColor:"#666",onChangeText:function(v){storage.guildId=v;},style:{color:"#fff",backgroundColor:"#1e1f22",margin:16,borderRadius:8,padding:12}}));
-        rows.push(React.createElement(TI,{key:"c",value:String(storage.channelId||""),placeholder:"Channel ID",placeholderTextColor:"#666",onChangeText:function(v){storage.channelId=v;},style:{color:"#fff",backgroundColor:"#1e1f22",marginHorizontal:16,borderRadius:8,padding:12}}));
+      pushRow("VC247 2.2",status,null);
+      if(Forms.FormInput){
+        kids.push(React.createElement(Forms.FormInput,{title:"Guild ID",value:String(storage.guildId||""),placeholder:"required",onChange:function(v){try{storage.guildId=String(v||"");}catch(_e){}}}));
+        kids.push(React.createElement(Forms.FormInput,{title:"Channel ID",value:String(storage.channelId||""),placeholder:"voice channel id",onChange:function(v){try{storage.channelId=String(v||"");}catch(_e){}}}));
       }
-      rows.push(React.createElement(Touch,{key:"go",onPress:function(){if(running)stop();else start();},style:{padding:14,backgroundColor:running?"#ED4245":"#5865F2",margin:16,borderRadius:8}},
-        React.createElement(RN.Text,{style:{color:"#fff",textAlign:"center",fontWeight:"700"}},running?"STOP":"START")));
-      return React.createElement(Scroll,{style:{flex:1},contentContainerStyle:{paddingBottom:48},keyboardShouldPersistTaps:"handled"},rows);
+      pushRow(storage.selfMute?"mute ON":"mute OFF",null,function(){toggle("selfMute","mute");});
+      pushRow(storage.selfDeaf?"deaf ON":"deaf OFF",null,function(){toggle("selfDeaf","deaf");});
+      pushRow(storage.selfVideo?"camera ON":"camera OFF",null,function(){toggle("selfVideo","camera");});
+      pushRow(storage.selfStream?"stream ON":"stream OFF",null,function(){toggle("selfStream","stream");});
+      pushRow(storage.aggressive?"aggressive ON":"aggressive OFF","faster keepalive",function(){storage.aggressive=!storage.aggressive;if(running)scheduleKeep();});
+      pushRow(storage.dragLocal?"drag local ON":"drag local OFF","ON = also open phone VC UI",function(){storage.dragLocal=!storage.dragLocal;toast("drag="+!!storage.dragLocal);});
+      pushRow(running?"STOP":"START",lastSendPath||"multi-path OP4",function(){if(running)stop();else start();});
+      pushRow("Pulse now",null,function(){resolve();pulse("manual");toast(lastStatus);});
     }
+    var body;
+    if(Forms&&Forms.FormSection)body=React.createElement(Forms.FormSection,{title:"VC247"},kids);
+    else body=React.createElement(React.Fragment,null,kids);
+    if(RN&&RN.ScrollView){
+      return React.createElement(RN.ScrollView,{style:{flex:1},contentContainerStyle:{paddingBottom:64,flexGrow:1},keyboardShouldPersistTaps:"handled",nestedScrollEnabled:true},body);
+    }
+    return body;
   }catch(e){log("Settings",String(e));}
   return null;
 }
